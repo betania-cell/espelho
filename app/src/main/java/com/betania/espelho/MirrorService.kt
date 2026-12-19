@@ -67,6 +67,10 @@ class MirrorService : Service() {
     private var cropCanvas: Canvas? = null
     private val baos = ByteArrayOutputStream(65536)
 
+    @Volatile private var latestJpeg: ByteArray? = null
+    @Volatile private var lastHttpActivity = 0L
+    @Volatile private var httpClientActive = false
+
     @Volatile private var waitingAck = false
     @Volatile private var lastFrameTime = 0L
     @Volatile private var lastSentTime = 0L
@@ -246,14 +250,20 @@ class MirrorService : Service() {
         } ?: return
 
         try {
-            if (MirrorSettings.isPaused) return
-            val server = wsServer ?: return
-            if (server.connections.isEmpty()) return
-
             val now = System.currentTimeMillis()
+            val httpActive = (now - lastHttpActivity) < 4000L
+            if (httpClientActive != httpActive) {
+                httpClientActive = httpActive
+                updateClientCount()
+            }
+
+            if (MirrorSettings.isPaused) return
+            val server = wsServer
+            val hasWs = server != null && server.connections.isNotEmpty()
+            if (!hasWs && !httpActive) return
+
             val minInterval = 1000L / MirrorSettings.maxFps.coerceAtLeast(1)
             if (now - lastFrameTime < minInterval) return
-            if (waitingAck && (now - lastSentTime < 1200L)) return
 
             val plane = image.planes[0]
             val buffer = plane.buffer
@@ -293,14 +303,25 @@ class MirrorService : Service() {
             outBitmap.compress(Bitmap.CompressFormat.JPEG, MirrorSettings.jpegQuality, baos)
             val bytes = baos.toByteArray()
 
+            latestJpeg = bytes
             lastFrameTime = now
-            lastSentTime = now
-            waitingAck = true
-            server.broadcast(bytes)
+
+            if (hasWs && (!waitingAck || (now - lastSentTime >= 1200L))) {
+                lastSentTime = now
+                waitingAck = true
+                server?.broadcast(bytes)
+            }
         } catch (_: Exception) {
         } finally {
             image.close()
         }
+    }
+
+    private fun updateClientCount() {
+        val wsCount = wsServer?.connections?.size ?: 0
+        val httpCount = if (httpClientActive) 1 else 0
+        MirrorSettings.connectedClients = wsCount + httpCount
+        MirrorSettings.notifyChanged()
     }
 
     private fun startServers() {
@@ -336,20 +357,61 @@ class MirrorService : Service() {
                             try {
                                 client.soTimeout = 2000
                                 val input = client.getInputStream().bufferedReader()
+                                val requestLine = input.readLine() ?: ""
                                 while (true) {
                                     val line = input.readLine() ?: break
                                     if (line.isEmpty()) break
                                 }
+                                val path = requestLine.split(" ").getOrNull(1) ?: "/"
                                 val out = client.getOutputStream()
-                                val header = (
-                                    "HTTP/1.1 200 OK\r\n" +
-                                    "Content-Type: text/html; charset=utf-8\r\n" +
-                                    "Content-Length: ${htmlBytes.size}\r\n" +
-                                    "Cache-Control: no-store\r\n" +
-                                    "Connection: close\r\n\r\n"
-                                ).toByteArray(Charsets.US_ASCII)
-                                out.write(header)
-                                out.write(htmlBytes)
+
+                                if (path.startsWith("/frame.jpg")) {
+                                    lastHttpActivity = System.currentTimeMillis()
+                                    if (!httpClientActive) {
+                                        httpClientActive = true
+                                        updateClientCount()
+                                    }
+                                    val jpg = latestJpeg
+                                    if (jpg != null) {
+                                        val header = (
+                                            "HTTP/1.1 200 OK\r\n" +
+                                            "Content-Type: image/jpeg\r\n" +
+                                            "Content-Length: ${jpg.size}\r\n" +
+                                            "Cache-Control: no-store, no-cache\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        ).toByteArray(Charsets.US_ASCII)
+                                        out.write(header)
+                                        out.write(jpg)
+                                    } else {
+                                        val header = (
+                                            "HTTP/1.1 503 Service Unavailable\r\n" +
+                                            "Content-Length: 0\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        ).toByteArray(Charsets.US_ASCII)
+                                        out.write(header)
+                                    }
+                                } else if (path.startsWith("/config.json")) {
+                                    val cfg = MirrorSettings.configJson().toByteArray(Charsets.UTF_8)
+                                    val header = (
+                                        "HTTP/1.1 200 OK\r\n" +
+                                        "Content-Type: application/json\r\n" +
+                                        "Content-Length: ${cfg.size}\r\n" +
+                                        "Cache-Control: no-store\r\n" +
+                                        "Connection: close\r\n\r\n"
+                                    ).toByteArray(Charsets.US_ASCII)
+                                    out.write(header)
+                                    out.write(cfg)
+                                } else {
+                                    val header = (
+                                        "HTTP/1.1 200 OK\r\n" +
+                                        "Content-Type: text/html; charset=utf-8\r\n" +
+                                        "Content-Length: ${htmlBytes.size}\r\n" +
+                                        "Cache-Control: no-store\r\n" +
+                                        "Connection: close\r\n\r\n"
+                                    ).toByteArray(Charsets.US_ASCII)
+                                    out.write(header)
+                                    out.write(htmlBytes)
+                                }
                                 out.flush()
                             } catch (_: Exception) {
                             } finally {
@@ -370,6 +432,7 @@ class MirrorService : Service() {
     private fun stopMirroring() {
         MirrorSettings.isRunning = false
         MirrorSettings.isPaused = false
+        httpClientActive = false
         MirrorSettings.connectedClients = 0
         MirrorSettings.notifyChanged()
 
@@ -389,6 +452,7 @@ class MirrorService : Service() {
         try { mediaProjection?.stop() } catch (_: Exception) {}
         mediaProjection = null
 
+        latestJpeg = null
         rawBitmap?.recycle()
         rawBitmap = null
         croppedBitmap?.recycle()
@@ -407,15 +471,13 @@ class MirrorService : Service() {
 
         override fun onOpen(conn: WebSocket?, handshake: ClientHandshake?) {
             waitingAck = false
-            MirrorSettings.connectedClients = connections.size
-            MirrorSettings.notifyChanged()
+            updateClientCount()
             conn?.send(MirrorSettings.configJson())
         }
 
         override fun onClose(conn: WebSocket?, code: Int, reason: String?, remote: Boolean) {
             if (connections.isEmpty()) waitingAck = false
-            MirrorSettings.connectedClients = connections.size
-            MirrorSettings.notifyChanged()
+            updateClientCount()
         }
 
         override fun onMessage(conn: WebSocket?, message: String?) {
@@ -444,22 +506,27 @@ private const val TV_HTML = """<!DOCTYPE html>
     height: 100%;
     background: #000;
     overflow: hidden;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    position: relative;
   }
-  #screen {
-    max-width: 100vw;
-    max-height: 100vh;
-    object-fit: contain;
+  .frameImg {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    margin: auto;
+    max-width: 100%;
+    max-height: 100%;
+    -webkit-transform-origin: center center;
     transform-origin: center center;
   }
   #status {
     position: fixed;
     top: 16px;
     left: 16px;
+    z-index: 10;
     color: #fff;
-    background: rgba(0,0,0,0.7);
+    background: rgba(0,0,0,0.75);
     padding: 8px 14px;
     border-radius: 6px;
     font-family: sans-serif;
@@ -469,39 +536,106 @@ private const val TV_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <div id="status">Conectando ao celular...</div>
-  <img id="screen" alt="" />
+  <img id="screenA" class="frameImg" alt="" style="visibility:visible;z-index:2;" />
+  <img id="screenB" class="frameImg" alt="" style="visibility:hidden;z-index:1;" />
   <script>
-    const img = document.getElementById('screen');
-    const status = document.getElementById('status');
-    let currentUrl = null;
-    let zoom = 100;
-    let rotation = 0;
-    let ws = null;
+    var imgA = document.getElementById('screenA');
+    var imgB = document.getElementById('screenB');
+    var statusEl = document.getElementById('status');
+    var currentUrl = null;
+    var zoom = 100;
+    var rotation = 0;
+    var ws = null;
+    var wsWorked = false;
+    var httpMode = false;
+    var firstFrameOk = false;
+    var activeA = true;
 
     function applyTransform() {
-      const s = zoom / 100;
-      img.style.transform = 'scale(' + s + ') rotate(' + rotation + 'deg)';
-      if (rotation === 90 || rotation === 270) {
-        img.style.maxWidth = '100vh';
-        img.style.maxHeight = '100vw';
-      } else {
-        img.style.maxWidth = '100vw';
-        img.style.maxHeight = '100vh';
-      }
+      var s = zoom / 100;
+      var t = 'scale(' + s + ') rotate(' + rotation + 'deg)';
+      imgA.style.webkitTransform = t;
+      imgA.style.transform = t;
+      imgB.style.webkitTransform = t;
+      imgB.style.transform = t;
     }
 
-    function connect() {
-      ws = new WebSocket('ws://' + location.hostname + ':8081');
-      ws.binaryType = 'blob';
+    function startHttpMode() {
+      if (httpMode) return;
+      httpMode = true;
+      statusEl.style.display = 'block';
+      statusEl.innerHTML = 'Carregando modo TV...';
+
+      function loadNext() {
+        var target = activeA ? imgB : imgA;
+        var current = activeA ? imgA : imgB;
+        target.onload = function() {
+          target.style.zIndex = 2;
+          target.style.visibility = 'visible';
+          current.style.zIndex = 1;
+          current.style.visibility = 'hidden';
+          activeA = !activeA;
+          if (!firstFrameOk) {
+            firstFrameOk = true;
+            statusEl.style.display = 'none';
+          }
+          setTimeout(loadNext, 10);
+        };
+        target.onerror = function() {
+          setTimeout(loadNext, 250);
+        };
+        target.src = '/frame.jpg?t=' + (new Date().getTime());
+      }
+      loadNext();
+
+      setInterval(function() {
+        try {
+          var xhr = new XMLHttpRequest();
+          xhr.open('GET', '/config.json?t=' + (new Date().getTime()), true);
+          xhr.onreadystatechange = function() {
+            if (xhr.readyState === 4 && xhr.status === 200) {
+              try {
+                var cfg = JSON.parse(xhr.responseText);
+                zoom = cfg.zoom || 100;
+                rotation = cfg.rotation || 0;
+                applyTransform();
+              } catch (e) {}
+            }
+          };
+          xhr.send(null);
+        } catch (e) {}
+      }, 800);
+    }
+
+    function startWs() {
+      if (typeof WebSocket === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) {
+        startHttpMode();
+        return;
+      }
+      try {
+        ws = new WebSocket('ws://' + location.hostname + ':8081');
+        ws.binaryType = 'blob';
+      } catch (e) {
+        startHttpMode();
+        return;
+      }
+
+      setTimeout(function() {
+        if (!firstFrameOk && !httpMode) {
+          try { if (ws) ws.close(); } catch (e) {}
+          startHttpMode();
+        }
+      }, 2500);
 
       ws.onopen = function() {
-        status.textContent = 'Aguardando imagem...';
+        wsWorked = true;
+        statusEl.innerHTML = 'Aguardando imagem...';
       };
 
       ws.onmessage = function(evt) {
         if (typeof evt.data === 'string') {
           try {
-            const msg = JSON.parse(evt.data);
+            var msg = JSON.parse(evt.data);
             if (msg.type === 'config') {
               zoom = msg.zoom || 100;
               rotation = msg.rotation || 0;
@@ -510,32 +644,37 @@ private const val TV_HTML = """<!DOCTYPE html>
           } catch (e) {}
           return;
         }
-        status.style.display = 'none';
-        const nextUrl = URL.createObjectURL(evt.data);
-        img.onload = function() {
+        firstFrameOk = true;
+        statusEl.style.display = 'none';
+        var nextUrl = URL.createObjectURL(evt.data);
+        imgA.onload = function() {
           if (currentUrl) URL.revokeObjectURL(currentUrl);
           currentUrl = nextUrl;
           if (ws && ws.readyState === 1) ws.send('ack');
         };
-        img.onerror = function() {
+        imgA.onerror = function() {
           URL.revokeObjectURL(nextUrl);
-          if (ws && ws.readyState === 1) ws.send('ack');
+          startHttpMode();
         };
-        img.src = nextUrl;
+        imgA.src = nextUrl;
       };
 
       ws.onclose = function() {
-        status.style.display = 'block';
-        status.textContent = 'Reconectando ao celular...';
-        setTimeout(connect, 1500);
+        if (!wsWorked && !httpMode) {
+          startHttpMode();
+        } else if (!httpMode) {
+          statusEl.style.display = 'block';
+          statusEl.innerHTML = 'Reconectando...';
+          setTimeout(startWs, 1500);
+        }
       };
 
       ws.onerror = function() {
-        ws.close();
+        if (!httpMode) startHttpMode();
       };
     }
 
-    connect();
+    startWs();
   </script>
 </body>
 </html>"""
