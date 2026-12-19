@@ -1,5 +1,6 @@
 package com.betania.espelho
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -83,20 +84,20 @@ class MirrorService : Service() {
         try {
             when (intent?.action) {
                 ACTION_START -> {
+                    startAsForeground()
                     MirrorSettings.lastError = ""
-                    val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
+                    val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                     val data = if (Build.VERSION.SDK_INT >= 33) {
                         intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
                     } else {
                         @Suppress("DEPRECATION")
                         intent.getParcelableExtra(EXTRA_DATA)
                     }
-                    if (resultCode != -1 && data != null) {
-                        startAsForeground()
+                    if (resultCode == Activity.RESULT_OK && data != null) {
                         startServers()
                         startProjection(resultCode, data)
                     } else {
-                        MirrorSettings.lastError = "Permissão de tela inválida."
+                        MirrorSettings.lastError = "Permissão de captura não recebida (código $resultCode)."
                         MirrorSettings.notifyChanged()
                         stopSelf()
                     }
@@ -105,7 +106,9 @@ class MirrorService : Service() {
                     captureHandler?.post { setupOrResizeDisplay() }
                 }
                 ACTION_SEND_CONFIG -> {
-                    wsServer?.broadcast(MirrorSettings.configJson())
+                    thread(start = true) {
+                        try { wsServer?.broadcast(MirrorSettings.configJson()) } catch (_: Exception) {}
+                    }
                 }
                 ACTION_STOP -> {
                     stopMirroring()
