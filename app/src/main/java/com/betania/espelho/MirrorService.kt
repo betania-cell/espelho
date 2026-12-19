@@ -53,6 +53,7 @@ class MirrorService : Service() {
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+    private var displayManager: DisplayManager? = null
 
     private var wsServer: MirrorWsServer? = null
     private var httpServerSocket: ServerSocket? = null
@@ -61,6 +62,8 @@ class MirrorService : Service() {
     private var screenWidth = 720
     private var screenHeight = 1600
     private var screenDpi = 320
+    private var currentCaptureW = 0
+    private var currentCaptureH = 0
 
     private var rawBitmap: Bitmap? = null
     private var croppedBitmap: Bitmap? = null
@@ -75,13 +78,25 @@ class MirrorService : Service() {
     @Volatile private var lastFrameTime = 0L
     @Volatile private var lastSentTime = 0L
 
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY && MirrorSettings.isRunning) {
+                captureHandler?.post { setupOrResizeDisplay() }
+            }
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         readScreenMetrics()
         captureThread = HandlerThread("MirrorCaptureThread").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
+        displayManager?.registerDisplayListener(displayListener, captureHandler)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -132,8 +147,7 @@ class MirrorService : Service() {
     private fun readScreenMetrics() {
         try {
             val dm = DisplayMetrics()
-            val displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
+            val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
             if (display != null) {
                 @Suppress("DEPRECATION")
                 display.getRealMetrics(dm)
@@ -211,6 +225,12 @@ class MirrorService : Service() {
             val w = ((screenWidth * scale).toInt() and 1.inv()).coerceAtLeast(120)
             val h = ((screenHeight * scale).toInt() and 1.inv()).coerceAtLeast(120)
 
+            if (w == currentCaptureW && h == currentCaptureH && virtualDisplay != null) {
+                return
+            }
+
+            currentCaptureW = w
+            currentCaptureH = h
             MirrorSettings.captureWidth = w
             MirrorSettings.captureHeight = h
             MirrorSettings.notifyChanged()
@@ -433,6 +453,8 @@ class MirrorService : Service() {
         MirrorSettings.isRunning = false
         MirrorSettings.isPaused = false
         httpClientActive = false
+        currentCaptureW = 0
+        currentCaptureH = 0
         MirrorSettings.connectedClients = 0
         MirrorSettings.notifyChanged()
 
@@ -461,6 +483,7 @@ class MirrorService : Service() {
     }
 
     override fun onDestroy() {
+        displayManager?.unregisterDisplayListener(displayListener)
         stopMirroring()
         captureThread?.quitSafely()
         super.onDestroy()
@@ -508,7 +531,7 @@ private const val TV_HTML = """<!DOCTYPE html>
     overflow: hidden;
     position: relative;
   }
-  .frameImg {
+  #screen {
     position: absolute;
     top: 0;
     left: 0;
@@ -536,11 +559,9 @@ private const val TV_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <div id="status">Conectando ao celular...</div>
-  <img id="screenA" class="frameImg" alt="" style="visibility:visible;z-index:2;" />
-  <img id="screenB" class="frameImg" alt="" style="visibility:hidden;z-index:1;" />
+  <img id="screen" alt="" />
   <script>
-    var imgA = document.getElementById('screenA');
-    var imgB = document.getElementById('screenB');
+    var img = document.getElementById('screen');
     var statusEl = document.getElementById('status');
     var currentUrl = null;
     var zoom = 100;
@@ -549,15 +570,12 @@ private const val TV_HTML = """<!DOCTYPE html>
     var wsWorked = false;
     var httpMode = false;
     var firstFrameOk = false;
-    var activeA = true;
 
     function applyTransform() {
       var s = zoom / 100;
       var t = 'scale(' + s + ') rotate(' + rotation + 'deg)';
-      imgA.style.webkitTransform = t;
-      imgA.style.transform = t;
-      imgB.style.webkitTransform = t;
-      imgB.style.transform = t;
+      img.style.webkitTransform = t;
+      img.style.transform = t;
     }
 
     function startHttpMode() {
@@ -567,25 +585,21 @@ private const val TV_HTML = """<!DOCTYPE html>
       statusEl.innerHTML = 'Carregando modo TV...';
 
       function loadNext() {
-        var target = activeA ? imgB : imgA;
-        var current = activeA ? imgA : imgB;
-        target.onload = function() {
-          target.style.zIndex = 2;
-          target.style.visibility = 'visible';
-          current.style.zIndex = 1;
-          current.style.visibility = 'hidden';
-          activeA = !activeA;
-          if (!firstFrameOk) {
-            firstFrameOk = true;
-            statusEl.style.display = 'none';
-          }
-          setTimeout(loadNext, 10);
-        };
-        target.onerror = function() {
-          setTimeout(loadNext, 250);
-        };
-        target.src = '/frame.jpg?t=' + (new Date().getTime());
+        img.src = '/frame.jpg?t=' + (new Date().getTime());
       }
+
+      img.onload = function() {
+        if (!firstFrameOk) {
+          firstFrameOk = true;
+          statusEl.style.display = 'none';
+        }
+        setTimeout(loadNext, 10);
+      };
+
+      img.onerror = function() {
+        setTimeout(loadNext, 250);
+      };
+
       loadNext();
 
       setInterval(function() {
@@ -647,16 +661,16 @@ private const val TV_HTML = """<!DOCTYPE html>
         firstFrameOk = true;
         statusEl.style.display = 'none';
         var nextUrl = URL.createObjectURL(evt.data);
-        imgA.onload = function() {
+        img.onload = function() {
           if (currentUrl) URL.revokeObjectURL(currentUrl);
           currentUrl = nextUrl;
           if (ws && ws.readyState === 1) ws.send('ack');
         };
-        imgA.onerror = function() {
+        img.onerror = function() {
           URL.revokeObjectURL(nextUrl);
           startHttpMode();
         };
-        imgA.src = nextUrl;
+        img.src = nextUrl;
       };
 
       ws.onclose = function() {
