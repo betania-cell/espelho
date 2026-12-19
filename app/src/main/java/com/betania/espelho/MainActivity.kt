@@ -20,6 +20,7 @@ import java.net.NetworkInterface
 class MainActivity : AppCompatActivity() {
 
     private lateinit var txtStatus: TextView
+    private lateinit var txtError: TextView
     private lateinit var txtUrl: TextView
     private lateinit var btnToggleMirror: Button
     private lateinit var btnPause: Button
@@ -34,13 +35,21 @@ class MainActivity : AppCompatActivity() {
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == RESULT_OK && result.data != null) {
-            val intent = Intent(this, MirrorService::class.java).apply {
-                action = MirrorService.ACTION_START
-                putExtra(MirrorService.EXTRA_RESULT_CODE, result.resultCode)
-                putExtra(MirrorService.EXTRA_DATA, result.data)
+        try {
+            if (result.resultCode == RESULT_OK && result.data != null) {
+                val intent = Intent(this, MirrorService::class.java).apply {
+                    action = MirrorService.ACTION_START
+                    putExtra(MirrorService.EXTRA_RESULT_CODE, result.resultCode)
+                    putExtra(MirrorService.EXTRA_DATA, result.data)
+                }
+                ContextCompat.startForegroundService(this, intent)
+            } else {
+                MirrorSettings.lastError = "Permissão de captura cancelada."
+                updateUi()
             }
-            ContextCompat.startForegroundService(this, intent)
+        } catch (e: Throwable) {
+            MirrorSettings.lastError = "Erro ao iniciar serviço: ${e.javaClass.simpleName}: ${e.message}"
+            updateUi()
         }
     }
 
@@ -52,9 +61,23 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val msg = "${throwable.javaClass.simpleName}: ${throwable.message}\n${throwable.stackTrace.take(5).joinToString("\n")}"
+                getSharedPreferences("espelho_prefs", MODE_PRIVATE)
+                    .edit()
+                    .putString("last_crash", msg)
+                    .commit()
+            } catch (_: Throwable) {}
+            defaultHandler?.uncaughtException(thread, throwable)
+        }
+
         setContentView(R.layout.activity_main)
 
         txtStatus = findViewById(R.id.txtStatus)
+        txtError = findViewById(R.id.txtError)
         txtUrl = findViewById(R.id.txtUrl)
         btnToggleMirror = findViewById(R.id.btnToggleMirror)
         btnPause = findViewById(R.id.btnPause)
@@ -66,12 +89,20 @@ class MainActivity : AppCompatActivity() {
         btnRotate = findViewById(R.id.btnRotate)
         blackoutOverlay = findViewById(R.id.blackoutOverlay)
 
+        val prefs = getSharedPreferences("espelho_prefs", MODE_PRIVATE)
+        val savedCrash = prefs.getString("last_crash", null)
+        if (!savedCrash.isNullOrEmpty()) {
+            MirrorSettings.lastError = "Último erro: $savedCrash"
+            prefs.edit().remove("last_crash").apply()
+        }
+
         btnToggleMirror.setOnClickListener {
             if (MirrorSettings.isRunning) {
                 startService(Intent(this, MirrorService::class.java).apply {
                     action = MirrorService.ACTION_STOP
                 })
             } else {
+                MirrorSettings.lastError = ""
                 startMirrorFlow()
             }
         }
@@ -91,7 +122,6 @@ class MainActivity : AppCompatActivity() {
             blackoutOverlay.visibility = View.GONE
         }
 
-        // Resolucao / Pixels (- / + de 5 em 5%)
         findViewById<Button>(R.id.btnScaleMinus).setOnClickListener {
             MirrorSettings.scalePercent = (MirrorSettings.scalePercent - 5).coerceAtLeast(20)
             notifyResize()
@@ -101,7 +131,6 @@ class MainActivity : AppCompatActivity() {
             notifyResize()
         }
 
-        // Qualidade JPEG (- / + de 5 em 5%)
         findViewById<Button>(R.id.btnQualityMinus).setOnClickListener {
             MirrorSettings.jpegQuality = (MirrorSettings.jpegQuality - 5).coerceAtLeast(10)
             updateUi()
@@ -111,7 +140,6 @@ class MainActivity : AppCompatActivity() {
             updateUi()
         }
 
-        // FPS (- / + de 5 em 5)
         findViewById<Button>(R.id.btnFpsMinus).setOnClickListener {
             MirrorSettings.maxFps = (MirrorSettings.maxFps - 5).coerceAtLeast(5)
             updateUi()
@@ -121,7 +149,6 @@ class MainActivity : AppCompatActivity() {
             updateUi()
         }
 
-        // Zoom na TV (- / + de 5 em 5%)
         findViewById<Button>(R.id.btnZoomMinus).setOnClickListener {
             MirrorSettings.tvZoomPercent = (MirrorSettings.tvZoomPercent - 5).coerceAtLeast(50)
             notifyTvConfig()
@@ -131,7 +158,6 @@ class MainActivity : AppCompatActivity() {
             notifyTvConfig()
         }
 
-        // Rotacao na TV
         btnRotate.setOnClickListener {
             MirrorSettings.tvRotation = (MirrorSettings.tvRotation + 90) % 360
             notifyTvConfig()
@@ -147,18 +173,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startMirrorFlow() {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            requestScreenCapture()
+        try {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                requestScreenCapture()
+            }
+        } catch (e: Throwable) {
+            MirrorSettings.lastError = "Erro permissão: ${e.javaClass.simpleName}: ${e.message}"
+            updateUi()
         }
     }
 
     private fun requestScreenCapture() {
-        val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projectionLauncher.launch(pm.createScreenCaptureIntent())
+        try {
+            val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            projectionLauncher.launch(pm.createScreenCaptureIntent())
+        } catch (e: Throwable) {
+            MirrorSettings.lastError = "Erro captura: ${e.javaClass.simpleName}: ${e.message}"
+            updateUi()
+        }
     }
 
     private fun notifyResize() {
@@ -181,16 +217,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateUi() {
         val ip = getLocalIpAddress()
-        txtUrl.text = "Abra na TV: http://$ip:${MirrorService.HTTP_PORT}"
+
+        if (MirrorSettings.lastError.isNotEmpty()) {
+            txtError.visibility = View.VISIBLE
+            txtError.text = MirrorSettings.lastError
+        } else {
+            txtError.visibility = View.GONE
+        }
 
         if (MirrorSettings.isRunning) {
             val tvInfo = if (MirrorSettings.connectedClients > 0) "TV conectada" else "Aguardando TV..."
             val pauseInfo = if (MirrorSettings.isPaused) " (Pausado)" else ""
             txtStatus.text = "Status: Espelhando — $tvInfo$pauseInfo"
+            txtUrl.text = "Abra na TV agora:\nhttp://$ip:${MirrorService.HTTP_PORT}"
             btnToggleMirror.text = "PARAR ESPELHAMENTO"
             btnToggleMirror.setBackgroundColor(0xFFC62828.toInt())
         } else {
             txtStatus.text = "Status: Parado"
+            txtUrl.text = "1) Clique em INICIAR ESPELHAMENTO\n2) Abra na TV: http://$ip:${MirrorService.HTTP_PORT}"
             btnToggleMirror.text = "INICIAR ESPELHAMENTO"
             btnToggleMirror.setBackgroundColor(0xFF1976D2.toInt())
         }

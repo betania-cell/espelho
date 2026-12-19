@@ -32,15 +32,26 @@
                 android:textSize="15sp" />
 
             <TextView
+                android:id="@+id/txtError"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="#3B1212"
+                android:padding="10dp"
+                android:textColor="#FF8A80"
+                android:textSize="13sp"
+                android:visibility="gone" />
+
+            <TextView
                 android:id="@+id/txtUrl"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
                 android:background="#1E1E1E"
                 android:padding="12dp"
-                android:text="Abra na TV: http://..."
+                android:text="1) Clique em INICIAR\n2) Abra na TV: http://..."
                 android:textColor="#64B5F6"
-                android:textSize="16sp"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
             <Button
@@ -81,7 +92,6 @@
                     android:textColor="#FFFFFF" />
             </LinearLayout>
 
-            <!-- CONTROLE DE PIXELS / RESOLUCAO -->
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -127,7 +137,6 @@
                     android:textSize="22sp" />
             </LinearLayout>
 
-            <!-- CONTROLE DE QUALIDADE -->
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -173,7 +182,6 @@
                     android:textSize="22sp" />
             </LinearLayout>
 
-            <!-- CONTROLE DE FPS -->
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -219,7 +227,6 @@
                     android:textSize="22sp" />
             </LinearLayout>
 
-            <!-- CONTROLE DE ZOOM NA TV -->
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -265,7 +272,6 @@
                     android:textSize="22sp" />
             </LinearLayout>
 
-            <!-- ROTACAO -->
             <Button
                 android:id="@+id/btnRotate"
                 android:layout_width="match_parent"
@@ -280,7 +286,6 @@
         </LinearLayout>
     </ScrollView>
 
-    <!-- OVERLAY TELA ESCURA -->
     <FrameLayout
         android:id="@+id/blackoutOverlay"
         android:layout_width="match_parent"

@@ -14,6 +14,7 @@ object MirrorSettings {
     @Volatile var captureWidth: Int = 0
     @Volatile var captureHeight: Int = 0
     @Volatile var connectedClients: Int = 0
+    @Volatile var lastError: String = ""
 
     private val mainHandler = Handler(Looper.getMainLooper())
     var onStateChanged: (() -> Unit)? = null

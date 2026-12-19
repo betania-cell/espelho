@@ -22,7 +22,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.util.DisplayMetrics
-import android.view.WindowManager
+import android.view.Display
 import androidx.core.app.NotificationCompat
 import org.java_websocket.WebSocket
 import org.java_websocket.handshake.ClientHandshake
@@ -80,51 +80,65 @@ class MirrorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START -> {
-                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
-                val data = if (Build.VERSION.SDK_INT >= 33) {
-                    intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(EXTRA_DATA)
+        try {
+            when (intent?.action) {
+                ACTION_START -> {
+                    MirrorSettings.lastError = ""
+                    val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
+                    val data = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(EXTRA_DATA)
+                    }
+                    if (resultCode != -1 && data != null) {
+                        startAsForeground()
+                        startServers()
+                        startProjection(resultCode, data)
+                    } else {
+                        MirrorSettings.lastError = "Permissão de tela inválida."
+                        MirrorSettings.notifyChanged()
+                        stopSelf()
+                    }
                 }
-                if (resultCode != -1 && data != null) {
-                    startAsForeground()
-                    startServers()
-                    startProjection(resultCode, data)
-                } else {
+                ACTION_RESIZE -> {
+                    captureHandler?.post { setupOrResizeDisplay() }
+                }
+                ACTION_SEND_CONFIG -> {
+                    wsServer?.broadcast(MirrorSettings.configJson())
+                }
+                ACTION_STOP -> {
+                    stopMirroring()
                     stopSelf()
                 }
             }
-            ACTION_RESIZE -> {
-                captureHandler?.post { setupOrResizeDisplay() }
-            }
-            ACTION_SEND_CONFIG -> {
-                wsServer?.broadcast(MirrorSettings.configJson())
-            }
-            ACTION_STOP -> {
-                stopMirroring()
-                stopSelf()
-            }
+        } catch (e: Throwable) {
+            MirrorSettings.lastError = "Erro no serviço: ${e.javaClass.simpleName}: ${e.message}"
+            MirrorSettings.isRunning = false
+            MirrorSettings.notifyChanged()
+            stopMirroring()
+            stopSelf()
         }
         return START_NOT_STICKY
     }
 
     private fun readScreenMetrics() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        screenDpi = resources.displayMetrics.densityDpi
-        if (Build.VERSION.SDK_INT >= 30) {
-            val bounds = wm.currentWindowMetrics.bounds
-            screenWidth = bounds.width()
-            screenHeight = bounds.height()
-        } else {
+        try {
             val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(dm)
-            screenWidth = dm.widthPixels
-            screenHeight = dm.heightPixels
-        }
+            val displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
+            if (display != null) {
+                @Suppress("DEPRECATION")
+                display.getRealMetrics(dm)
+                screenWidth = dm.widthPixels
+                screenHeight = dm.heightPixels
+                screenDpi = dm.densityDpi
+                return
+            }
+        } catch (_: Throwable) {}
+        screenWidth = resources.displayMetrics.widthPixels
+        screenHeight = resources.displayMetrics.heightPixels
+        screenDpi = resources.displayMetrics.densityDpi
     }
 
     private fun startAsForeground() {
@@ -141,13 +155,13 @@ class MirrorService : Service() {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Espelho TV ativo")
             .setContentText("Transmitindo tela na rede Wi-Fi")
-            .setSmallIcon(R.drawable.ic_app)
+            .setSmallIcon(android.R.drawable.ic_menu_slideshow)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .build()
@@ -162,6 +176,12 @@ class MirrorService : Service() {
     private fun startProjection(resultCode: Int, data: Intent) {
         val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         mediaProjection = pm.getMediaProjection(resultCode, data)
+        if (mediaProjection == null) {
+            MirrorSettings.lastError = "MediaProjection retornou nulo."
+            MirrorSettings.notifyChanged()
+            stopSelf()
+            return
+        }
         mediaProjection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 stopMirroring()
@@ -176,38 +196,43 @@ class MirrorService : Service() {
     }
 
     private fun setupOrResizeDisplay() {
-        if (!MirrorSettings.isRunning || mediaProjection == null) return
+        try {
+            if (!MirrorSettings.isRunning || mediaProjection == null) return
 
-        readScreenMetrics()
-        val scale = MirrorSettings.scalePercent / 100f
-        val w = ((screenWidth * scale).toInt() and 1.inv()).coerceAtLeast(120)
-        val h = ((screenHeight * scale).toInt() and 1.inv()).coerceAtLeast(120)
+            readScreenMetrics()
+            val scale = MirrorSettings.scalePercent / 100f
+            val w = ((screenWidth * scale).toInt() and 1.inv()).coerceAtLeast(120)
+            val h = ((screenHeight * scale).toInt() and 1.inv()).coerceAtLeast(120)
 
-        MirrorSettings.captureWidth = w
-        MirrorSettings.captureHeight = h
-        MirrorSettings.notifyChanged()
+            MirrorSettings.captureWidth = w
+            MirrorSettings.captureHeight = h
+            MirrorSettings.notifyChanged()
 
-        val oldReader = imageReader
-        val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        newReader.setOnImageAvailableListener({ reader ->
-            processFrame(reader)
-        }, captureHandler)
+            val oldReader = imageReader
+            val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            newReader.setOnImageAvailableListener({ reader ->
+                processFrame(reader)
+            }, captureHandler)
 
-        imageReader = newReader
+            imageReader = newReader
 
-        if (virtualDisplay == null) {
-            virtualDisplay = mediaProjection?.createVirtualDisplay(
-                "EspelhoTV",
-                w, h, screenDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                newReader.surface, null, captureHandler
-            )
-        } else {
-            virtualDisplay?.resize(w, h, screenDpi)
-            virtualDisplay?.surface = newReader.surface
+            if (virtualDisplay == null) {
+                virtualDisplay = mediaProjection?.createVirtualDisplay(
+                    "EspelhoTV",
+                    w, h, screenDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    newReader.surface, null, captureHandler
+                )
+            } else {
+                virtualDisplay?.resize(w, h, screenDpi)
+                virtualDisplay?.surface = newReader.surface
+            }
+
+            oldReader?.close()
+        } catch (e: Throwable) {
+            MirrorSettings.lastError = "Erro captura: ${e.javaClass.simpleName}: ${e.message}"
+            MirrorSettings.notifyChanged()
         }
-
-        oldReader?.close()
     }
 
     private fun processFrame(reader: ImageReader) {
@@ -276,12 +301,18 @@ class MirrorService : Service() {
     }
 
     private fun startServers() {
-        if (wsServer == null) {
-            wsServer = MirrorWsServer(WS_PORT).apply {
-                isReuseAddr = true
-                start()
+        try {
+            if (wsServer == null) {
+                wsServer = MirrorWsServer(WS_PORT).apply {
+                    isReuseAddr = true
+                    start()
+                }
             }
+        } catch (e: Throwable) {
+            MirrorSettings.lastError = "Erro WS: ${e.message}"
+            MirrorSettings.notifyChanged()
         }
+
         if (!httpRunning) {
             httpRunning = true
             thread(start = true) {
@@ -323,7 +354,11 @@ class MirrorService : Service() {
                             }
                         }
                     }
-                } catch (_: Exception) {
+                } catch (e: Throwable) {
+                    if (httpRunning) {
+                        MirrorSettings.lastError = "Erro HTTP: ${e.message}"
+                        MirrorSettings.notifyChanged()
+                    }
                 }
             }
         }
