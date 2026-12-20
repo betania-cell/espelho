@@ -84,6 +84,7 @@ class MirrorService : Service() {
         override fun onDisplayChanged(displayId: Int) {
             if (displayId == Display.DEFAULT_DISPLAY && MirrorSettings.isRunning) {
                 captureHandler?.post { setupOrResizeDisplay() }
+                captureHandler?.postDelayed({ setupOrResizeDisplay() }, 250)
             }
         }
     }
@@ -527,19 +528,13 @@ private const val TV_HTML = """<!DOCTYPE html>
     padding: 0;
     width: 100%;
     height: 100%;
-    background: #000;
+    background: #000000;
     overflow: hidden;
-    position: relative;
   }
   #screen {
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    margin: auto;
-    max-width: 100%;
-    max-height: 100%;
+    display: block;
+    position: relative;
+    border: 0;
     -webkit-transform-origin: center center;
     transform-origin: center center;
   }
@@ -570,13 +565,56 @@ private const val TV_HTML = """<!DOCTYPE html>
     var wsWorked = false;
     var httpMode = false;
     var firstFrameOk = false;
+    var lastW = 0;
+    var lastH = 0;
+    var lastRot = -1;
 
-    function applyTransform() {
+    function wipeTrail() {
+      document.body.style.backgroundColor = '#010101';
+      setTimeout(function() {
+        document.body.style.backgroundColor = '#000000';
+      }, 40);
+    }
+
+    function applyLayout() {
+      var vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      var vh = window.innerHeight || document.documentElement.clientHeight || 720;
+      var iw = img.naturalWidth || img.width || 0;
+      var ih = img.naturalHeight || img.height || 0;
+      if (iw <= 0 || ih <= 0) return;
+
+      var rot = rotation % 360;
+      var scaleFit;
+      if (rot === 90 || rot === 270) {
+        scaleFit = Math.min(vw / ih, vh / iw);
+      } else {
+        scaleFit = Math.min(vw / iw, vh / ih);
+      }
+
+      var drawW = Math.round(iw * scaleFit);
+      var drawH = Math.round(ih * scaleFit);
+
+      img.style.width = drawW + 'px';
+      img.style.height = drawH + 'px';
+      img.style.left = Math.round((vw - drawW) / 2) + 'px';
+      img.style.top = Math.round((vh - drawH) / 2) + 'px';
+
       var s = zoom / 100;
-      var t = 'scale(' + s + ') rotate(' + rotation + 'deg)';
+      var t = 'scale(' + s + ') rotate(' + rot + 'deg)';
       img.style.webkitTransform = t;
       img.style.transform = t;
+
+      if (iw !== lastW || ih !== lastH || rot !== lastRot) {
+        lastW = iw;
+        lastH = ih;
+        lastRot = rot;
+        wipeTrail();
+      }
     }
+
+    window.onresize = function() {
+      applyLayout();
+    };
 
     function startHttpMode() {
       if (httpMode) return;
@@ -593,6 +631,7 @@ private const val TV_HTML = """<!DOCTYPE html>
           firstFrameOk = true;
           statusEl.style.display = 'none';
         }
+        applyLayout();
         setTimeout(loadNext, 10);
       };
 
@@ -612,13 +651,13 @@ private const val TV_HTML = """<!DOCTYPE html>
                 var cfg = JSON.parse(xhr.responseText);
                 zoom = cfg.zoom || 100;
                 rotation = cfg.rotation || 0;
-                applyTransform();
+                applyLayout();
               } catch (e) {}
             }
           };
           xhr.send(null);
         } catch (e) {}
-      }, 800);
+      }, 600);
     }
 
     function startWs() {
@@ -639,7 +678,7 @@ private const val TV_HTML = """<!DOCTYPE html>
           try { if (ws) ws.close(); } catch (e) {}
           startHttpMode();
         }
-      }, 2500);
+      }, 600);
 
       ws.onopen = function() {
         wsWorked = true;
@@ -653,7 +692,7 @@ private const val TV_HTML = """<!DOCTYPE html>
             if (msg.type === 'config') {
               zoom = msg.zoom || 100;
               rotation = msg.rotation || 0;
-              applyTransform();
+              applyLayout();
             }
           } catch (e) {}
           return;
@@ -664,6 +703,7 @@ private const val TV_HTML = """<!DOCTYPE html>
         img.onload = function() {
           if (currentUrl) URL.revokeObjectURL(currentUrl);
           currentUrl = nextUrl;
+          applyLayout();
           if (ws && ws.readyState === 1) ws.send('ack');
         };
         img.onerror = function() {
